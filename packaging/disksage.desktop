@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=DiskSage
+GenericName=Disk Usage Analyser
+Comment=See what fills your disk and what is safe to delete
+Exec=DiskSage %f
+Icon=disksage
+Terminal=false
+Categories=System;Filesystem;
+Keywords=disk;space;usage;storage;cleanup;
+StartupWMClass=disksage
