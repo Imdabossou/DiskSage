@@ -26,6 +26,7 @@ On Windows, some folders can only be measured by an administrator. DiskSage offe
 - Your own files and anything DiskSage doesn't recognise need an extra "I've checked" tick.
 - DiskSage won't delete system files, programs, or anything that should be cleaned with a tool. For those, it tells you which tool to use.
 - For folders like Temp, it empties the folder instead of removing the folder itself.
+- **Advanced mode** (Settings → "Advanced mode: let me delete anything") is for when you know better. Items DiskSage would refuse get a "Delete anyway (advanced)…" button and the Delete key works on them too. It still goes to the bin, shows why DiskSage advises against it, and needs a tick first. Links and other drives are never offered. The view updates straight away, with no rescan.
 
 ## Command line
 

@@ -40,6 +40,8 @@ fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
 struct Prefs {
     theme: String,
     all_drives: bool,
+    /// Offers "Delete anyway" for items DiskSage would normally refuse.
+    advanced: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -75,6 +77,8 @@ struct Confirm {
     act: Act,
     check: bool,
     checked: bool,
+    /// Advanced mode: DiskSage would normally refuse this.
+    forced: bool,
 }
 
 struct Trashing {
@@ -332,8 +336,14 @@ impl App {
             self.say("This is the demo: none of these files exist, so nothing was deleted.".into(), false);
             return;
         }
-        if let Allowed::Yes { act, check } = allowed(r, node, &path) {
-            self.confirm = Some(Confirm { path, act, check, checked: false });
+        match allowed(r, node, &path) {
+            Allowed::Yes { act, check } => self.confirm = Some(Confirm { path, act, check, checked: false, forced: false }),
+            Allowed::No(_) if self.prefs.advanced => {
+                if let Some(act) = actions::forced(node, path.is_empty()) {
+                    self.confirm = Some(Confirm { path, act, check: true, checked: false, forced: true });
+                }
+            }
+            Allowed::No(_) => {}
         }
     }
 
@@ -610,6 +620,9 @@ impl App {
                     ui.separator();
                     ui.checkbox(&mut self.prefs.all_drives, "Include other drives mounted inside")
                         .on_hover_text("Normally a scan stays on one drive, so a USB disk or network share inside the folder isn't counted as part of it. Takes effect on the next scan.");
+                    ui.separator();
+                    ui.checkbox(&mut self.prefs.advanced, "Advanced mode: let me delete anything")
+                        .on_hover_text("Adds \u{201c}Delete anyway\u{201d} to items DiskSage would normally refuse, for when you know better. It still goes to the bin and still asks first. Links and other drives are never offered.");
                 });
             });
         });
@@ -1316,7 +1329,17 @@ impl App {
                 ask = ui.add_enabled(!busy, egui::Button::new(label).min_size(egui::vec2(ui.available_width(), 30.0))).clicked();
             }
             Allowed::No(why) => {
-                ui.add_enabled(false, egui::Button::new("Can't be deleted from here").min_size(egui::vec2(ui.available_width(), 30.0)));
+                let force = if self.prefs.advanced { actions::forced(n, path.is_empty()) } else { None };
+                match force {
+                    Some(act) => {
+                        let label = if act == Act::Contents { "Empty anyway (advanced)…" } else { "Delete anyway (advanced)…" };
+                        let text = RichText::new(label).color(level_color(Level::Keep, ui.visuals().dark_mode));
+                        ask = ui.add_enabled(!busy, egui::Button::new(text).min_size(egui::vec2(ui.available_width(), 30.0))).clicked();
+                    }
+                    None => {
+                        ui.add_enabled(false, egui::Button::new("Can't be deleted from here").min_size(egui::vec2(ui.available_width(), 30.0)));
+                    }
+                }
                 ui.weak(why);
             }
         }
@@ -1361,11 +1384,24 @@ impl App {
                     ui.colored_label(level_color(rule.level, dark), rule.title);
                 });
             }
+            if c.forced {
+                ui.add_space(6.0);
+                ui.colored_label(
+                    level_color(Level::Keep, dark),
+                    "DiskSage advises against this (see why on the right). Only go ahead if you're sure.",
+                );
+            }
             ui.add_space(6.0);
             ui.weak(format!("You can put it back from the {bin} if you change your mind. The space is only freed once you empty the {bin}."));
             if c.check {
                 ui.add_space(6.0);
-                let text = if n.rule.is_none() { "I know what this is and I don't need it" } else { "I've checked and I don't need this" };
+                let text = if c.forced {
+                    "I understand the risk and want to delete it anyway"
+                } else if n.rule.is_none() {
+                    "I know what this is and I don't need it"
+                } else {
+                    "I've checked and I don't need this"
+                };
                 ui.checkbox(&mut c.checked, text);
             }
             ui.add_space(10.0);

@@ -65,6 +65,18 @@ pub fn allowed(node: &Node, is_root: bool) -> Allowed {
     }
 }
 
+/// Advanced mode: what "Delete anyway" does for an item that `allowed` refuses, or `None` when even
+/// that isn't offered. Links and other drives stay out: DiskSage never looked inside them, and moving
+/// a mount point to the bin could take a whole drive with it. The scanned folder itself can only be
+/// emptied, as the view needs something to show.
+pub fn forced(node: &Node, is_root: bool) -> Option<Act> {
+    match node.kind {
+        Kind::Skipped => None,
+        _ if is_root => (node.is_dir() && !node.children.is_empty()).then_some(Act::Contents),
+        _ => Some(Act::Trash),
+    }
+}
+
 /// Result of moving one item to the bin.
 pub struct Outcome {
     pub tree_path: Vec<u32>,
@@ -134,5 +146,17 @@ mod tests {
         let mut home = node(Kind::Dir, Some("A user's home folder"), false);
         home.children.push(node(Kind::File, None, false));
         assert!(act(&home, true).is_none(), "never offer to empty a scanned home folder");
+    }
+
+    #[test]
+    fn advanced_mode_overrides_everything_but_links_and_drives() {
+        assert_eq!(forced(&node(Kind::Dir, Some("Windows itself"), true), false), Some(Act::Trash));
+        assert_eq!(forced(&node(Kind::Dir, Some("Downloads"), true), false), Some(Act::Trash));
+        assert_eq!(forced(&node(Kind::Unreadable, None, false), false), Some(Act::Trash));
+        assert_eq!(forced(&node(Kind::Skipped, None, false), false), None);
+        let mut home = node(Kind::Dir, Some("A user's home folder"), false);
+        assert_eq!(forced(&home, true), None, "an empty scanned folder has nothing to remove");
+        home.children.push(node(Kind::File, None, false));
+        assert_eq!(forced(&home, true), Some(Act::Contents), "the scanned folder is emptied, never removed");
     }
 }
