@@ -12,6 +12,7 @@
 cargo run --release                                     # the app
 cargo run --release -- --demo                           # a made-up folder, nothing on disk touched
 cargo test --locked                                     # tests
+cargo test --locked -- --ignored --test-threads 1       # Windows, macOS: uses the real bin, mounts a drive
 cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo build --release --target x86_64-pc-windows-gnu    # Windows exe from Linux

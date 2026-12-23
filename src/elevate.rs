@@ -63,4 +63,31 @@ mod tests {
         assert_eq!(q(r"C:\"), r#""C:\\""#);
         assert_eq!(q(r"C:\Program Files"), r#""C:\Program Files""#);
     }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "helper for the test below"]
+    fn print_arguments() {
+        for a in std::env::args_os().skip(1) {
+            println!("got <{}>", crate::disks::drive_root(a.into()).display());
+        }
+    }
+
+    /// Hands a drive to another process the way `relaunch` does, starting in System32 as elevated
+    /// programs do.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "starts another process"]
+    fn a_drive_survives_the_trip_to_another_process() {
+        use std::os::windows::process::CommandExt;
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--nocapture", "print_arguments"])
+            .raw_arg(quoted(std::path::Path::new(r"C:\")))
+            .current_dir(r"C:\Windows\System32")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains(r"got <C:\>"), "{text}");
+        assert_eq!(std::path::absolute(r"C:\").unwrap(), std::path::Path::new(r"C:\"));
+    }
 }

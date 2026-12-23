@@ -295,3 +295,126 @@ mod tests {
         assert_eq!(forced(&home, true), Some(Act::Contents), "the scanned folder is emptied, never removed");
     }
 }
+
+/// Tests that change the real system (the bin, mounted drives), so they only run when asked:
+/// `cargo test -- --ignored --test-threads 1`. CI runs them on Windows and macOS.
+#[cfg(all(test, any(windows, target_os = "macos")))]
+mod real_system {
+    use super::*;
+    use std::process::Command;
+
+    fn workdir() -> tempfile::TempDir {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        std::fs::create_dir_all(&base).unwrap();
+        tempfile::tempdir_in(base).unwrap()
+    }
+
+    fn sh(program: &str, args: &[&str]) -> String {
+        let out = Command::new(program).args(args).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        assert!(out.status.success(), "{program} {args:?}: {text} {}", String::from_utf8_lossy(&out.stderr));
+        text
+    }
+
+    #[cfg(windows)]
+    fn in_bin(name: &str) -> bool {
+        trash::os_limited::list().unwrap().iter().any(|i| i.name.to_string_lossy() == name)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "uses the real Recycle Bin"]
+    fn a_file_goes_to_the_recycle_bin() {
+        let dir = workdir();
+        let file = dir.path().join("disksage-test-small.txt");
+        std::fs::write(&file, "hello").unwrap();
+        assert_eq!(trash_one(&file, &disks::mount_points()), Ok(true));
+        assert!(!file.exists());
+        assert!(in_bin("disksage-test-small.txt"));
+    }
+
+    /// A network share has no Recycle Bin.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "uses a network share"]
+    fn a_file_the_bin_cannot_take_stays() {
+        let dir = workdir();
+        let file = dir.path().join("disksage-test-share.txt");
+        std::fs::write(&file, "hello").unwrap();
+        let share = PathBuf::from(format!(r"\\localhost\{}", file.display().to_string().replacen(':', "$", 1)));
+        assert!(share.exists(), "{} can't be reached", share.display());
+        let result = trash_one(&share, &disks::mount_points());
+        println!("share: {result:?}");
+        assert!(result.is_err());
+        assert!(file.exists(), "deleted for good");
+    }
+
+    /// Limits every Recycle Bin to 1 MB for the length of the test.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "changes the Recycle Bin settings"]
+    fn a_file_too_big_for_the_bin_is_never_lost() {
+        const LIMIT: &str = r"Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume' | ForEach-Object { Set-ItemProperty $_.PSPath MaxCapacity 1; $_.PSChildName }";
+        println!("limited: {}", sh("powershell", &["-NoProfile", "-Command", LIMIT]));
+        let dir = workdir();
+        let file = dir.path().join("disksage-test-big.bin");
+        std::fs::write(&file, vec![7u8; 40 << 20]).unwrap();
+        let result = trash_one(&file, &disks::mount_points());
+        println!("too big: {result:?}, still there: {}, in the bin: {}", file.exists(), in_bin("disksage-test-big.bin"));
+        assert_eq!(result.is_err(), file.exists());
+        assert!(file.exists() || in_bin("disksage-test-big.bin"), "deleted for good");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "mounts a drive in a folder"]
+    fn a_folder_with_a_drive_mounted_inside_stays() {
+        let dir = workdir();
+        let outer = dir.path().join("outer");
+        let mount = outer.join("deep").join("disk");
+        std::fs::create_dir_all(&mount).unwrap();
+        let at = mount.display().to_string();
+        let volume = sh("mountvol", &[r"C:\", "/L"]);
+        sh("mountvol", &[&at, &volume]);
+        let visible = mount.join("Windows").exists();
+        let result = trash_one(&outer, &disks::mount_points());
+        let scanned = crate::scan::scan(&outer, &Default::default(), &Default::default());
+        sh("mountvol", &[&at, "/D"]);
+        println!("mounted: {result:?}, scanned {} files", scanned.root.files);
+        assert!(visible, "the drive wasn't mounted");
+        assert!(result.unwrap_err().contains("another drive"));
+        assert_eq!(scanned.root.files, 0, "the scan stays on its own drive");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "mounts a disk image"]
+    fn a_folder_with_a_hidden_volume_mounted_inside_stays() {
+        let dir = workdir();
+        let outer = dir.path().canonicalize().unwrap().join("outer");
+        let mount = outer.join("nas");
+        std::fs::create_dir_all(&mount).unwrap();
+        let (image, at) = (dir.path().join("disk.dmg").display().to_string(), mount.display().to_string());
+        sh("hdiutil", &["create", "-size", "10m", "-fs", "HFS+", "-volname", "DiskSageTest", &image]);
+        sh("hdiutil", &["attach", "-nobrowse", "-mountpoint", &at, &image]);
+        std::fs::write(mount.join("precious.txt"), "x").unwrap();
+        let result = trash_one(&outer, &disks::mount_points());
+        let survived = mount.join("precious.txt").exists();
+        sh("hdiutil", &["detach", "-force", &at]);
+        println!("mounted: {result:?}");
+        assert!(result.unwrap_err().contains("another drive"));
+        assert!(survived);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "uses the real Bin"]
+    fn a_file_goes_to_the_bin() {
+        let dir = workdir();
+        let file = dir.path().join("disksage-test-small.txt");
+        std::fs::write(&file, "hello").unwrap();
+        let result = trash_one(&file, &disks::mount_points());
+        println!("bin: {result:?}");
+        assert_eq!(result.is_err(), file.exists(), "moved or left alone, never in between");
+    }
+}

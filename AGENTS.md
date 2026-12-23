@@ -34,4 +34,5 @@ Disk space analyser with beginner-friendly "safe to delete" advice, for Windows,
 - Global npm `lib/node_modules` must stay "Don't delete". It holds installed programs.
 - Test deletion with a sandbox `HOME` under `target/`, so the real Trash isn't touched.
 - Wine runs the Windows build with `WINEDLLOVERRIDES="mscoree,mshtml="`.
-- Not yet verified on real macOS and Windows machines: Recycle Bin refusal of items it can't take, OneDrive placeholders and the admin relaunch.
+- The ignored tests use the real bin and mount drives, and change the Recycle Bin size limit. Run them on CI's Windows and macOS machines, not on someone's PC.
+- Not yet verified on real machines: OneDrive placeholders and the UAC prompt of the admin relaunch.

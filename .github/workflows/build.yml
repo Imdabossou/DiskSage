@@ -38,6 +38,10 @@ jobs:
         run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
+      - name: Tests on the real bin and mounted drives
+        if: runner.os != 'Linux'
+        timeout-minutes: 10
+        run: cargo test --locked -- --ignored --nocapture --test-threads 1
 
   bundle:
     needs: test
