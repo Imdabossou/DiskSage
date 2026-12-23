@@ -140,7 +140,17 @@ fn trash_one(path: &Path, mounts: &std::io::Result<Vec<PathBuf>>) -> Result<bool
     if let Some(m) = disks::volume_inside(&path) {
         return Err(format!("another drive is mounted at {}", m.display()));
     }
-    trash::delete(&path).map(|()| true).map_err(|e| e.to_string())
+    trash::delete(&path).map(|()| true).map_err(|e| plain(&e))
+}
+
+/// The reason without the wrapping meant for programmers.
+fn plain(e: &trash::Error) -> String {
+    match e {
+        trash::Error::Os { description, .. } | trash::Error::Unknown { description } => {
+            description.strip_prefix("windows error: ").unwrap_or(description).to_string()
+        }
+        _ => e.to_string(),
+    }
 }
 
 /// The first mount point at `path` or anywhere below it. A link is never followed.
@@ -281,6 +291,12 @@ mod tests {
         assert_eq!(real_name(&shown), Ok(odd));
         std::fs::write(dir.path().join(std::ffi::OsStr::from_bytes(b"caf\xe8.txt")), "x").unwrap();
         assert!(real_name(&shown).is_err(), "two files look the same");
+    }
+
+    #[test]
+    fn bin_errors_read_plainly() {
+        let e = trash::Error::Os { code: 1, description: "windows error: the item is too large for the Recycle Bin".into() };
+        assert_eq!(plain(&e), "the item is too large for the Recycle Bin");
     }
 
     #[test]

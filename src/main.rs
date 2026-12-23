@@ -69,4 +69,13 @@ mod tests {
         assert_eq!(find(&["--theme", "dark"]), None);
         assert_eq!(find(&["--theme", "dark", "/data"]), Some("/data".into()));
     }
+
+    /// What Windows shows under the exe's Properties.
+    #[test]
+    fn the_windows_details_have_the_current_version() {
+        let rc = include_str!("../assets/DiskSage.rc");
+        let v = env!("CARGO_PKG_VERSION");
+        assert_eq!(rc.matches(&format!("\"{v}\"")).count(), 2);
+        assert_eq!(rc.matches(&format!("VERSION {},0", v.replace('.', ","))).count(), 2);
+    }
 }
