@@ -22,7 +22,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, windows-latest, macos-latest]
+        # Intel Macs: the Apple Silicon ones often have no free machine. The app is universal either way.
+        os: [ubuntu-22.04, windows-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -52,7 +53,7 @@ jobs:
           # 22.04 keeps the glibc requirement low for older distributions
           - { os: ubuntu-22.04, platform: linux-x64 }
           - { os: windows-latest, platform: windows-x64 }
-          - { os: macos-latest, platform: macos-universal }
+          - { os: macos-15-intel, platform: macos-universal }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
