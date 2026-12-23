@@ -1,16 +1,30 @@
 //! `DiskSage --report <folder>`: scans without a window and prints what it found as plain text.
 
 use crate::advice::{self, Level};
+use crate::disks;
 use crate::scan::{self, ScanResult};
 use crate::tree::{self, fmt_count, fmt_size};
 use std::fmt::Write;
+use std::io::Write as _;
 use std::path::Path;
 
 pub fn run(path: &Path, stay_on_drive: bool) -> i32 {
-    let progress = scan::Progress::default();
-    let r = scan::scan(path, &scan::Options { stay_on_drive, same_drive: vec![] }, &progress);
-    print!("{}", text(&r));
-    0
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    if let Err(e) = std::fs::metadata(&path) {
+        eprintln!("DiskSage can't open {}: {e}", path.display());
+        return 1;
+    }
+    let same_drive = disks::same_drive(&path, &disks::list());
+    let r = scan::with_deep_stack(|| scan::scan(&path, &scan::Options { stay_on_drive, same_drive }, &scan::Progress::default()));
+    // Not `print!`: that panics when the reader stops early, as in `| head`.
+    let mut out = std::io::stdout();
+    match out.write_all(text(&r).as_bytes()).and_then(|()| out.flush()) {
+        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => {
+            eprintln!("DiskSage couldn't write the report: {e}");
+            1
+        }
+        _ => 0,
+    }
 }
 
 pub fn text(r: &ScanResult) -> String {
@@ -33,7 +47,7 @@ pub fn text(r: &ScanResult) -> String {
     }
 
     let (safe, tool) = totals(r);
-    let _ = writeln!(s, "\nSuggestions: about {} safe to delete, {} more with the right tool", fmt_size(safe), fmt_size(tool));
+    let _ = writeln!(s, "\nSuggestions: about {} safe to delete, up to {} more with the right tool", fmt_size(safe), fmt_size(tool));
     for sg in r.suggestions.iter().take(25) {
         let rule = advice::rule(sg.rule);
         let p = tree::full_path(&r.root_path, &r.root, &sg.path);

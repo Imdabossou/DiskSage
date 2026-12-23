@@ -1,5 +1,5 @@
-# Tests every push to main and development on Linux, Windows and macOS, and builds the app for
-# all three. Push a tag like v0.1.0 to publish the builds as a GitHub release.
+# Tests on Linux, Windows and macOS and builds the app for all three. Runs on release tags and by
+# hand. Push a tag like v0.1.0 to publish the builds as a GitHub release.
 name: build
 
 on:

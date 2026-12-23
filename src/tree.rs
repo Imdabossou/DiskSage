@@ -18,6 +18,10 @@ pub struct Node {
     pub rule: Option<RuleId>,
     /// True when `rule` matched this item itself rather than a folder above it.
     pub own_rule: bool,
+    /// Something inside must stay or needs its own tool, so this can't be deleted as a whole.
+    pub holds_protected: bool,
+    /// The scan was stopped before it got through this folder.
+    pub incomplete: bool,
     pub expanded: bool,
 }
 
@@ -56,10 +60,14 @@ impl Node {
         self.rule.map_or(Level::Unknown, |r| advice::rule(r).level)
     }
 
+    fn sort_children(&mut self) {
+        self.children.sort_unstable_by(|a, b| b.size.cmp(&a.size).then_with(|| a.name.cmp(&b.name)));
+    }
+
     /// Sorts every folder's children biggest first.
     pub fn sort(&mut self) {
         use rayon::prelude::*;
-        self.children.sort_unstable_by(|a, b| b.size.cmp(&a.size).then_with(|| a.name.cmp(&b.name)));
+        self.sort_children();
         self.children.par_iter_mut().filter(|c| !c.children.is_empty()).for_each(Node::sort);
     }
 }
@@ -103,6 +111,40 @@ pub fn remove(root: &mut Node, path: &[u32]) -> Option<Node> {
     Some(n.children.remove(last as usize))
 }
 
+/// Sorts the folder at `path` and every folder above it again, after something in it was removed.
+/// Deepest first, so `path` stays valid on the way up.
+pub fn resort(root: &mut Node, path: &[u32]) {
+    for depth in (0..=path.len()).rev() {
+        if let Some(n) = root.get_mut(&path[..depth]) {
+            n.sort_children();
+        }
+    }
+}
+
+/// The names that lead from the root to `path`. Unlike the path itself they survive a re-sort.
+pub fn names(root: &Node, path: &[u32]) -> Vec<Box<str>> {
+    let mut n = root;
+    path.iter()
+        .map_while(|&i| {
+            n = n.children.get(i as usize)?;
+            Some(n.name.clone())
+        })
+        .collect()
+}
+
+/// The path to the item with these names, or to the deepest folder on the way that still exists.
+pub fn find(root: &Node, names: &[Box<str>]) -> Vec<u32> {
+    let mut n = root;
+    names
+        .iter()
+        .map_while(|name| {
+            let i = n.children.iter().position(|c| c.name == *name)?;
+            n = &n.children[i];
+            Some(i as u32)
+        })
+        .collect()
+}
+
 /// Fixes up a stored node path after the node at `removed` was taken out of the tree: a path
 /// inside it moves to its parent, and later siblings move up by one.
 pub fn adjust_after_remove(path: &mut Vec<u32>, removed: &[u32]) {
@@ -122,7 +164,8 @@ pub fn fmt_size(bytes: u64) -> String {
     }
     let mut v = bytes as f64;
     let mut u = 0;
-    while v >= 1024.0 && u < UNITS.len() - 1 {
+    // From 1023.5 on it would round up to "1024 MB", so move to the next unit already.
+    while v >= 1023.5 && u < UNITS.len() - 1 {
         v /= 1024.0;
         u += 1;
     }
@@ -161,7 +204,19 @@ mod tests {
     use super::*;
 
     fn leaf(name: &str, size: u64) -> Node {
-        Node { name: name.into(), size, files: 1, modified: 0, children: vec![], kind: Kind::File, rule: None, own_rule: false, expanded: false }
+        Node {
+            name: name.into(),
+            size,
+            files: 1,
+            modified: 0,
+            children: vec![],
+            kind: Kind::File,
+            rule: None,
+            own_rule: false,
+            holds_protected: false,
+            incomplete: false,
+            expanded: false,
+        }
     }
 
     #[test]
@@ -171,6 +226,7 @@ mod tests {
         assert_eq!(fmt_size(1536), "1.5 KB");
         assert_eq!(fmt_size(150 * 1024 * 1024), "150 MB");
         assert_eq!(fmt_size(13 * 1024 * 1024 * 1024), "13.0 GB");
+        assert_eq!(fmt_size(1024 * 1024 * 1024 - 1), "1.0 GB");
         assert_eq!(fmt_count(1234567), "1,234,567");
         assert_eq!(fmt_count(12), "12");
     }
@@ -192,6 +248,17 @@ mod tests {
         assert_eq!((root.size, root.files), (6, 2));
         assert_eq!(root.children[0].size, 5);
         assert!(remove(&mut root, &[]).is_none());
+    }
+
+    #[test]
+    fn items_are_found_again_after_a_sort() {
+        let mut root = leaf("root", 3);
+        root.kind = Kind::Dir;
+        root.children = vec![leaf("a", 1), leaf("b", 2)];
+        let b = names(&root, &[1]);
+        resort(&mut root, &[]);
+        assert_eq!(find(&root, &b), vec![0]);
+        assert_eq!(find(&root, &["b".into(), "gone".into()]), vec![0], "falls back to the folder that's left");
     }
 
     #[test]

@@ -2,8 +2,9 @@
 //! go to the Recycle Bin / Trash, so a mistake can be undone.
 
 use crate::advice::{self, Act, Level};
+use crate::disks;
 use crate::tree::{Kind, Node};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// "Recycle Bin" on Windows, "Bin" on macOS, "Trash" elsewhere.
 pub fn bin_name(os: u8) -> &'static str {
@@ -30,6 +31,17 @@ pub fn allowed(node: &Node, is_root: bool) -> Allowed {
         Kind::Skipped => return Allowed::No("This is a link or another drive; DiskSage didn't look inside it."),
         Kind::Unreadable => return Allowed::No("DiskSage couldn't open this folder, so it doesn't know what's inside."),
         _ => {}
+    }
+    if node.holds_protected && !is_root {
+        return Allowed::No(
+            "Something inside is needed by your system or a program, or needs its own tool. Open this folder and remove what you don't need instead.",
+        );
+    }
+    // In a cache nothing needs protecting; anywhere else there's no telling what wasn't seen.
+    if node.incomplete && !is_root && node.level() != Level::Safe {
+        return Allowed::No(
+            "The scan was stopped before it got through this folder, so DiskSage doesn't know everything that's inside. Scan again to delete it.",
+        );
     }
     let Some(id) = node.rule else {
         if is_root {
@@ -81,6 +93,8 @@ pub fn forced(node: &Node, is_root: bool) -> Option<Act> {
 pub struct Outcome {
     pub tree_path: Vec<u32>,
     pub bytes: u64,
+    /// It no longer existed, so nothing was moved.
+    pub gone: bool,
     pub error: Option<String>,
 }
 
@@ -92,14 +106,74 @@ pub fn trash_items(items: Vec<(Vec<u32>, PathBuf, u64)>) -> std::sync::Arc<std::
     std::thread::Builder::new()
         .name("trash".into())
         .spawn(move || {
+            let mounts = disks::mount_points();
             let out = items
                 .into_iter()
-                .map(|(tree_path, path, bytes)| Outcome { tree_path, bytes, error: trash::delete(&path).err().map(|e| e.to_string()) })
+                .map(|(tree_path, path, bytes)| match trash_one(&path, &mounts) {
+                    Ok(true) => Outcome { tree_path, bytes, gone: false, error: None },
+                    // As temporary files often are.
+                    Ok(false) => Outcome { tree_path, bytes: 0, gone: true, error: None },
+                    Err(e) => Outcome { tree_path, bytes, gone: false, error: Some(e) },
+                })
                 .collect();
             *s.lock().unwrap() = Some(out);
         })
         .expect("trash thread");
     slot
+}
+
+/// Moves one item to the bin. `Ok(false)` means it was already gone.
+fn trash_one(path: &Path, mounts: &std::io::Result<Vec<PathBuf>>) -> Result<bool, String> {
+    let path = real_name(path)?;
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.to_string()),
+        Ok(_) => {}
+    }
+    // Checked now rather than during the scan: a drive may have been mounted since. Moving the
+    // folder would take the drive's files along, and emptying the bin would then delete them.
+    let mounts = mounts.as_ref().map_err(|e| format!("couldn't check for drives mounted inside: {e}"))?;
+    if let Some(m) = mount_inside(&path, mounts) {
+        return Err(format!("another drive is mounted at {}", m.display()));
+    }
+    #[cfg(windows)]
+    if let Some(m) = disks::volume_inside(&path) {
+        return Err(format!("another drive is mounted at {}", m.display()));
+    }
+    trash::delete(&path).map(|()| true).map_err(|e| e.to_string())
+}
+
+/// The first mount point at `path` or anywhere below it. A link is never followed.
+fn mount_inside<'a>(path: &Path, mounts: &'a [PathBuf]) -> Option<&'a Path> {
+    let real = match (path.parent().and_then(|p| p.canonicalize().ok()), path.file_name()) {
+        (Some(parent), Some(name)) => parent.join(name),
+        _ => path.to_path_buf(),
+    };
+    mounts.iter().map(PathBuf::as_path).find(|m| m.starts_with(&real))
+}
+
+/// Names that aren't valid Unicode are shown with a replacement character. Finds the file such a
+/// name stands for, and refuses when it could be more than one.
+fn real_name(path: &Path) -> Result<PathBuf, String> {
+    const REPLACED: char = char::REPLACEMENT_CHARACTER;
+    if !path.to_string_lossy().contains(REPLACED) {
+        return Ok(path.to_path_buf());
+    }
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        let shown = c.as_os_str().to_string_lossy();
+        if !shown.contains(REPLACED) {
+            out.push(c);
+            continue;
+        }
+        let entries = std::fs::read_dir(&out).map_err(|e| e.to_string())?;
+        let mut matching = entries.flatten().map(|e| e.file_name()).filter(|n| n.to_string_lossy() == shown);
+        match (matching.next(), matching.next()) {
+            (Some(name), None) => out.push(name),
+            _ => return Err(format!("the name \u{201c}{shown}\u{201d} has unusual characters, so DiskSage can't tell which item it is")),
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -108,7 +182,19 @@ mod tests {
 
     fn node(kind: Kind, rule: Option<&str>, own: bool) -> Node {
         let rule = rule.map(|t| advice::RULES.iter().position(|r| r.title == t).unwrap() as advice::RuleId);
-        Node { name: "x".into(), size: 1, files: 1, modified: 0, children: vec![], kind, rule, own_rule: own, expanded: false }
+        Node {
+            name: "x".into(),
+            size: 1,
+            files: 1,
+            modified: 0,
+            children: vec![],
+            kind,
+            rule,
+            own_rule: own,
+            holds_protected: false,
+            incomplete: false,
+            expanded: false,
+        }
     }
 
     fn act(n: &Node, root: bool) -> Option<(Act, bool)> {
@@ -146,6 +232,55 @@ mod tests {
         let mut home = node(Kind::Dir, Some("A user's home folder"), false);
         home.children.push(node(Kind::File, None, false));
         assert!(act(&home, true).is_none(), "never offer to empty a scanned home folder");
+    }
+
+    #[test]
+    fn a_folder_holding_something_protected_stays() {
+        let mut local = node(Kind::Dir, Some("A user's home folder"), false);
+        assert!(act(&local, false).is_some());
+        local.holds_protected = true;
+        assert!(act(&local, false).is_none(), "~/.local holds ~/.local/share");
+        assert_eq!(forced(&local, false), Some(Act::Trash), "advanced mode still can");
+        let mut unseen = node(Kind::Dir, None, false);
+        unseen.incomplete = true;
+        assert!(act(&unseen, false).is_none(), "a stopped scan may have missed something protected");
+    }
+
+    #[test]
+    fn mounted_drives_are_found_at_and_below_a_folder() {
+        let mounts: Vec<PathBuf> = ["/", "/home", "/nowhere/mnt/nas"].iter().map(PathBuf::from).collect();
+        assert_eq!(mount_inside(Path::new("/nowhere/mnt"), &mounts), Some(Path::new("/nowhere/mnt/nas")));
+        assert_eq!(mount_inside(Path::new("/nowhere/mnt/nas"), &mounts), Some(Path::new("/nowhere/mnt/nas")));
+        assert_eq!(mount_inside(Path::new("/nowhere/mnt/na"), &mounts), None);
+        assert_eq!(mount_inside(Path::new("/nowhere/mnt/nas/film.mkv"), &mounts), None, "files on the drive are fine");
+    }
+
+    #[test]
+    fn a_missing_item_counts_as_gone_and_a_mounted_one_is_refused() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        std::fs::create_dir_all(&base).unwrap();
+        let dir = tempfile::tempdir_in(base).unwrap();
+        let inner = dir.path().canonicalize().unwrap().join("inner");
+        std::fs::create_dir(&inner).unwrap();
+        assert_eq!(trash_one(&inner.join("gone"), &Ok(vec![])), Ok(false));
+        assert!(trash_one(&inner, &Ok(vec![inner.join("nas")])).unwrap_err().contains("another drive"));
+        assert!(trash_one(&inner, &Err(std::io::Error::other("no"))).is_err(), "when in doubt, leave it");
+        assert!(inner.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn names_that_arent_unicode_find_their_file() {
+        use std::os::unix::ffi::OsStrExt;
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        std::fs::create_dir_all(&base).unwrap();
+        let dir = tempfile::tempdir_in(base).unwrap();
+        let odd = dir.path().join(std::ffi::OsStr::from_bytes(b"caf\xe9.txt"));
+        std::fs::write(&odd, "x").unwrap();
+        let shown = dir.path().join("caf\u{fffd}.txt");
+        assert_eq!(real_name(&shown), Ok(odd));
+        std::fs::write(dir.path().join(std::ffi::OsStr::from_bytes(b"caf\xe8.txt")), "x").unwrap();
+        assert!(real_name(&shown).is_err(), "two files look the same");
     }
 
     #[test]

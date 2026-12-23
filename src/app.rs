@@ -2,12 +2,14 @@
 
 use crate::actions::{self, Allowed};
 use crate::advice::{self, Act, Level};
+use crate::disks::{self, DiskInfo};
 use crate::scan::{self, Progress, ScanResult};
 use crate::theme::{self, badge, card, level_color, level_fill, palette};
 use crate::tree::{self, Kind, Node, fmt_age, fmt_count, fmt_size};
 use crate::treemap;
 use eframe::egui::{self, Align, Color32, Layout, RichText, Sense, Stroke};
 use egui_extras::{Column, TableBuilder};
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -15,7 +17,7 @@ use std::time::{Duration, Instant};
 
 const APP: &str = "DiskSage";
 
-pub fn run(args: Vec<String>) {
+pub fn run(args: Vec<OsString>) {
     let size = flag(&args, "--size")
         .and_then(|v| v.split_once('x'))
         .and_then(|(w, h)| Some([w.parse::<f32>().ok()?, h.parse::<f32>().ok()?]))
@@ -31,8 +33,20 @@ pub fn run(args: Vec<String>) {
     }
 }
 
-fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
-    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(String::as_str)
+fn flag<'a>(args: &'a [OsString], name: &str) -> Option<&'a str> {
+    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).and_then(|a| a.to_str())
+}
+
+/// What was typed or pasted as a folder: allows quotes (Windows' "Copy as path" adds them), `~` and
+/// a bare drive letter.
+fn typed_path(text: &str) -> PathBuf {
+    let t = text.trim().trim_matches('"');
+    if let (Some(rest), Some(home)) = (t.strip_prefix('~'), home_dir())
+        && (rest.is_empty() || rest.starts_with(std::path::is_separator))
+    {
+        return home.join(rest.trim_start_matches(std::path::is_separator));
+    }
+    disks::drive_root(PathBuf::from(t))
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Default)]
@@ -60,16 +74,6 @@ struct Running {
     started: Instant,
     /// Bytes in use on the drive, when scanning a whole drive: gives a progress bar.
     expected: Option<u64>,
-}
-
-struct DiskInfo {
-    name: String,
-    mount: PathBuf,
-    /// Further mount points of the same device (btrfs subvolumes).
-    also: Vec<PathBuf>,
-    total: u64,
-    free: u64,
-    removable: bool,
 }
 
 struct Confirm {
@@ -109,10 +113,12 @@ pub struct App {
     now: u64,
     last_accent: Option<Color32>,
     pending_select: Option<String>,
+    /// `--all-drives` was given: applies to this run without changing the saved setting.
+    all_drives_flag: bool,
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>, args: &[String]) -> App {
+    fn new(cc: &eframe::CreationContext<'_>, args: &[OsString]) -> App {
         crate::system_accent::start(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx);
         let prefs: Prefs = cc.storage.and_then(|s| eframe::get_value(s, "prefs")).unwrap_or_default();
@@ -142,10 +148,11 @@ impl App {
             confirm: None,
             trashing: None,
             message: None,
-            disks: list_disks(),
+            disks: disks::list(),
             now: scan::now_secs(),
             last_accent: None,
             pending_select: flag(args, "--select").map(str::to_string),
+            all_drives_flag: args.iter().any(|a| a == "--all-drives"),
         };
         if args.iter().any(|a| a == "--demo") {
             let r = crate::demo::build();
@@ -158,11 +165,9 @@ impl App {
             return app;
         }
         // A folder given on the command line is scanned straight away.
-        let skip_next = ["--theme", "--size", "--tab", "--select"];
-        let positional = args.iter().enumerate().find(|(i, a)| !a.starts_with("--") && (*i == 0 || !skip_next.contains(&args[i - 1].as_str())));
-        if let Some((_, p)) = positional {
-            app.path_input = p.clone();
-            app.start_scan(PathBuf::from(p));
+        if let Some(p) = crate::folder_arg(args) {
+            app.path_input = p.display().to_string();
+            app.start_scan(p);
         }
         app
     }
@@ -177,18 +182,14 @@ impl App {
             return;
         }
         let expected = self.disks.iter().find(|d| d.mount == abs).map(|d| d.total.saturating_sub(d.free));
-        // The drive holding this folder: the longest mount point it's under.
-        let same_drive = self
-            .disks
-            .iter()
-            .flat_map(|d| std::iter::once(&d.mount).chain(&d.also).map(move |m| (m, d)))
-            .filter(|(m, _)| abs.starts_with(m))
-            .max_by_key(|(m, _)| m.as_os_str().len())
-            .map(|(_, d)| std::iter::once(d.mount.clone()).chain(d.also.iter().cloned()).collect())
-            .unwrap_or_default();
-        let (progress, slot) = scan::start(abs.clone(), scan::Options { stay_on_drive: !self.prefs.all_drives, same_drive });
+        let same_drive = disks::same_drive(&abs, &self.disks);
+        let (progress, slot) = scan::start(abs.clone(), scan::Options { stay_on_drive: !self.all_drives(), same_drive });
         self.path_input = abs.display().to_string();
         self.running = Some(Running { path: abs, progress, slot, started: Instant::now(), expected });
+    }
+
+    fn all_drives(&self) -> bool {
+        self.prefs.all_drives || self.all_drives_flag
     }
 
     fn say(&mut self, text: String, error: bool) {
@@ -231,7 +232,6 @@ impl App {
     }
 
     fn finish_trash(&mut self, mut outcomes: Vec<actions::Outcome>, label: &str) {
-        let Some(r) = &mut self.result else { return };
         // Remove from the deepest and last index first so the other paths stay valid.
         outcomes.sort_by(|a, b| b.tree_path.cmp(&a.tree_path));
         let mut freed = 0;
@@ -239,30 +239,38 @@ impl App {
         let mut first_error = None;
         for o in &outcomes {
             match &o.error {
-                None => {
-                    freed += o.bytes;
-                    tree::remove(&mut r.root, &o.tree_path);
-                    if let Some(sel) = &mut self.selected {
-                        tree::adjust_after_remove(sel, &o.tree_path);
-                    }
-                    tree::adjust_after_remove(&mut self.map_root, &o.tree_path);
-                }
+                None => freed += o.bytes,
                 Some(e) => {
                     failed += 1;
                     first_error.get_or_insert_with(|| e.clone());
                 }
             }
         }
-        scan::analyse(r);
-        self.rows_dirty = true;
-        if self.selected.as_ref().is_some_and(|sel| r.root.get(sel).is_none()) {
-            self.selected = Some(vec![]);
+        let bin = bin(self.result.as_ref());
+        // The result is gone if the user went back to the start page meanwhile.
+        if let Some(r) = &mut self.result {
+            for o in outcomes.iter().filter(|o| o.error.is_none()) {
+                tree::remove(&mut r.root, &o.tree_path);
+                if let Some(sel) = &mut self.selected {
+                    tree::adjust_after_remove(sel, &o.tree_path);
+                }
+                tree::adjust_after_remove(&mut self.map_root, &o.tree_path);
+            }
+            // The folders above are smaller now, so they may belong further down their lists.
+            let selected = self.selected.as_ref().map(|sel| tree::names(&r.root, sel));
+            let map_root = tree::names(&r.root, &self.map_root);
+            // Everything moved in one go comes from the same folder.
+            if let Some((_, parent)) = outcomes.first().and_then(|o| o.tree_path.split_last()) {
+                tree::resort(&mut r.root, parent);
+            }
+            self.selected = selected.map(|names| tree::find(&r.root, &names));
+            self.map_root = tree::find(&r.root, &map_root);
+            scan::with_deep_stack(|| scan::analyse(r));
+            self.rows_dirty = true;
         }
-        if r.root.get(&self.map_root).is_none() {
-            self.map_root = vec![];
-        }
-        let bin = bin(Some(r));
-        let mut msg = if freed > 0 || failed == 0 {
+        let mut msg = if failed == 0 && !outcomes.is_empty() && outcomes.iter().all(|o| o.gone) {
+            format!("{label} was already gone, so there was nothing to move.")
+        } else if freed > 0 || failed == 0 {
             format!("Moved {} from {label} to the {bin}. Empty the {bin} to get the space back.", fmt_size(freed))
         } else {
             String::new()
@@ -272,7 +280,7 @@ impl App {
                 msg.push(' ');
             }
             msg.push_str(&format!(
-                "{} item{} couldn't be moved (probably in use or protected): {}",
+                "{} item{} couldn't be moved (in use, protected, or too big for the bin): {}",
                 failed,
                 if failed == 1 { "" } else { "s" },
                 first_error.unwrap_or_default()
@@ -330,13 +338,18 @@ impl App {
     }
 
     fn ask_trash(&mut self, path: Vec<u32>) {
+        // One at a time: the finished move renumbers the tree, which would point a second one at
+        // the wrong items.
+        if self.trashing.is_some() {
+            return;
+        }
         let Some(r) = &self.result else { return };
         let Some(node) = r.root.get(&path) else { return };
         if r.demo {
             self.say("This is the demo: none of these files exist, so nothing was deleted.".into(), false);
             return;
         }
-        match allowed(r, node, &path) {
+        match actions::allowed(node, path.is_empty()) {
             Allowed::Yes { act, check } => self.confirm = Some(Confirm { path, act, check, checked: false, forced: false }),
             Allowed::No(_) if self.prefs.advanced => {
                 if let Some(act) = actions::forced(node, path.is_empty()) {
@@ -369,10 +382,6 @@ impl App {
     }
 }
 
-fn allowed(_r: &ScanResult, n: &Node, path: &[u32]) -> Allowed {
-    actions::allowed(n, path.is_empty())
-}
-
 fn bin(r: Option<&ScanResult>) -> &'static str {
     actions::bin_name(r.map_or_else(advice::current_os, |r| r.os))
 }
@@ -383,40 +392,6 @@ fn short_name(name: &str) -> String {
 
 fn home_dir() -> Option<PathBuf> {
     std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
-}
-
-fn list_disks() -> Vec<DiskInfo> {
-    let Ok(disks) = sysinfo::Disks::new_with_refreshed_list() else { return vec![] };
-    let mut out: Vec<DiskInfo> = vec![];
-    for d in disks.iter() {
-        let mount = d.mount_point().to_path_buf();
-        let m = mount.to_string_lossy();
-        let hidden = ["/boot", "/efi", "/snap", "/run", "/var/lib/docker", "/System/Volumes", "/private/var/vm", "/dev", "/proc", "/sys"];
-        if d.total_space() < 1 << 30 || hidden.iter().any(|h| m.starts_with(h)) || out.iter().any(|o| o.mount == mount) {
-            continue;
-        }
-        let fs = d.file_system().to_string_lossy().to_lowercase();
-        if ["squashfs", "overlay", "tmpfs", "devtmpfs", "efivarfs", "ramfs"].contains(&fs.as_str()) {
-            continue;
-        }
-        let name = d.name().to_string_lossy().into_owned();
-        let name = if cfg!(target_os = "macos") && m == "/" && name.is_empty() { "Macintosh HD".into() } else { name };
-        out.push(DiskInfo { name, mount, also: vec![], total: d.total_space(), free: d.available_space(), removable: d.is_removable() });
-    }
-    out.sort_by(|a, b| a.mount.cmp(&b.mount));
-    // Linux: one device mounted in several places (btrfs subvolumes) is one drive. Keep the
-    // shortest mount point and remember the others so a scan counts them too.
-    if cfg!(target_os = "linux") {
-        let mut merged: Vec<DiskInfo> = vec![];
-        for d in out {
-            match merged.iter_mut().find(|m| !m.name.is_empty() && m.name == d.name && m.total == d.total) {
-                Some(m) => m.also.push(d.mount),
-                None => merged.push(d),
-            }
-        }
-        return merged;
-    }
-    out
 }
 
 /// Draws `text`, showing `code` spans as monospace buttons that copy themselves.
@@ -557,6 +532,10 @@ impl eframe::App for App {
 
         self.confirm_dialog(&ctx);
         self.keyboard(&ctx);
+        // What was just opened, closed or picked shows up in the next frame, so ask for one.
+        if self.rows_dirty || self.scroll_to_selected {
+            ctx.request_repaint();
+        }
     }
 }
 
@@ -570,7 +549,7 @@ impl App {
             job.append("Sage", 0.0, egui::TextFormat { font_id: egui::FontId::proportional(21.0), color: pal.accent, italics: true, ..Default::default() });
             if ui.add(egui::Label::new(job).sense(Sense::click())).on_hover_text("Back to the start page").clicked() && self.running.is_none() {
                 self.result = None;
-                self.disks = list_disks();
+                self.disks = disks::list();
             }
             ui.add_space(12.0);
             let busy = self.running.is_some();
@@ -595,7 +574,7 @@ impl App {
                 let label = if self.result.is_some() { "Rescan" } else { "Scan" };
                 let go = ui.add_sized(slot, egui::Button::new(RichText::new(label).strong()).fill(pal.accent.gamma_multiply(0.30))).clicked();
                 if go || enter {
-                    let p = PathBuf::from(self.path_input.trim());
+                    let p = typed_path(&self.path_input);
                     self.start_scan(p);
                 }
             }
@@ -665,9 +644,10 @@ impl App {
                 ui.spinner();
                 ui.label(format!("Moving {} to the {}…", t.label, bin(self.result.as_ref())));
             } else if let Some((msg, err, at)) = &self.message {
-                if at.elapsed() < Duration::from_secs(20) {
+                if let Some(left) = Duration::from_secs(20).checked_sub(at.elapsed()) {
+                    ui.ctx().request_repaint_after(left);
                     let c = if *err { level_color(Level::Keep, ui.visuals().dark_mode) } else { ui.visuals().text_color() };
-                    ui.colored_label(c, msg.as_str());
+                    ui.add(egui::Label::new(RichText::new(msg).color(c)).truncate());
                 } else {
                     self.message = None;
                 }
@@ -678,15 +658,16 @@ impl App {
                     && !crate::elevate::is_elevated()
                     && ui.small_button("Restart as administrator").on_hover_text("Measure the folders Windows only shows to administrators").clicked()
                 {
-                    match crate::elevate::relaunch(&r.root_path) {
+                    match crate::elevate::relaunch(&r.root_path, self.all_drives()) {
                         Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
                         Err(e) => self.message = Some((e, true, Instant::now())),
                     }
                 }
                 ui.weak(format!(
-                    "{} in {} files · scanned in {:.1} s{}",
+                    "{} in {} files · {} {:.1} s{}",
                     fmt_size(r.root.size),
                     fmt_count(r.root.files),
+                    if r.cancelled { "incomplete, stopped after" } else { "scanned in" },
                     r.elapsed.as_secs_f64(),
                     if r.errors > 0 { format!(" · {} folders couldn't be read", fmt_count(r.errors)) } else { String::new() }
                 ));
@@ -954,11 +935,12 @@ impl App {
         });
         ui.add_space(4.0);
         let base = r.root.get(&self.map_root).unwrap();
-        let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+        let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click());
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 6.0, pal.card);
-        let hover = ui.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p));
-        let (clicked, double) = ui.input(|i| (i.pointer.primary_clicked(), i.pointer.button_double_clicked(egui::PointerButton::Primary)));
+        // Through the response, so clicks on a dialog or menu above the map don't reach it.
+        let hover = resp.hover_pos();
+        let (clicked, double) = (resp.clicked(), resp.double_clicked());
         let mut hovered: Option<(Vec<u32>, egui::Rect)> = None;
 
         // Nested tiles: every folder big enough to read gets a title strip and its contents inside.
@@ -968,7 +950,7 @@ impl App {
         let selected = self.selected.clone();
         for t in &tiles {
             let n = r.root.get(&t.path).unwrap();
-            let fill = map_fill(n, dark, pal.card);
+            let fill = map_fill(n, dark);
             painter.rect(t.rect, 2.0, fill, Stroke::new(1.0, pal.bg), egui::StrokeKind::Inside);
             if t.title && t.rect.width() > 40.0 {
                 let label = format!("{}  {}", n.name, fmt_size(n.size));
@@ -1025,6 +1007,7 @@ impl App {
         let dark = ui.visuals().dark_mode;
         let mut show = None;
         let mut trash = None;
+        let busy = self.trashing.is_some();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             if r.suggestions.is_empty() {
                 ui.add_space(20.0);
@@ -1041,7 +1024,7 @@ impl App {
                     });
                     if tool > 0 {
                         ui.add_space(24.0);
-                        ui.label(RichText::new(fmt_size(tool)).size(26.0).strong().color(level_color(Level::Tool, dark)));
+                        ui.label(RichText::new(format!("up to {}", fmt_size(tool))).size(26.0).strong().color(level_color(Level::Tool, dark)));
                         ui.vertical(|ui| {
                             ui.label(RichText::new("more with the right tool").strong());
                             ui.weak("System clean-ups that need a proper tool rather than deleting files.");
@@ -1050,11 +1033,6 @@ impl App {
                 });
             });
             ui.add_space(8.0);
-            if r.suggestions.is_empty() {
-                ui.add_space(20.0);
-                ui.label("Nothing obvious to clean up here. Look at the biggest folders and files instead: the Folders and Largest files tabs, sorted by size.");
-                return;
-            }
             for sg in &r.suggestions {
                 let Some(n) = r.root.get(&sg.path) else { continue };
                 let rule = advice::rule(sg.rule);
@@ -1067,10 +1045,10 @@ impl App {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             // The main action always sits in the same slot at the far right.
                             let slot = egui::vec2(150.0, 26.0);
-                            match allowed(r, n, &sg.path) {
+                            match actions::allowed(n, sg.path.is_empty()) {
                                 Allowed::Yes { act, .. } => {
                                     let label = if act == Act::Contents { "Empty folder…" } else { "Move to bin…" };
-                                    if ui.add_sized(slot, egui::Button::new(label)).clicked() {
+                                    if ui.add_enabled(!busy, egui::Button::new(label).min_size(slot)).clicked() {
                                         trash = Some(sg.path.clone());
                                     }
                                 }
@@ -1143,7 +1121,7 @@ impl App {
                         ui.weak(fmt_age(n.modified, self.now));
                     });
                     row.col(|ui| {
-                        let folder = tree::full_path(&r.root_path, &r.root, &path[..path.len() - 1]);
+                        let folder = tree::full_path(&r.root_path, &r.root, &path[..path.len().saturating_sub(1)]);
                         ui.add(egui::Label::new(RichText::new(folder.display().to_string()).color(pal.weak)).truncate().selectable(false));
                     });
                     let resp = row.response();
@@ -1322,7 +1300,7 @@ impl App {
         ui.add_space(6.0);
         // The delete action keeps one slot; when it isn't available the reason goes in its place.
         let busy = self.trashing.is_some();
-        match allowed(r, n, &path) {
+        match actions::allowed(n, path.is_empty()) {
             Allowed::Yes { act, .. } => {
                 let bin = bin(Some(r));
                 let label = if act == Act::Contents { format!("Empty this folder (to the {bin})…") } else { format!("Move to the {bin}…") };
@@ -1376,7 +1354,14 @@ impl App {
             };
             ui.label(RichText::new(q).strong().size(16.0));
             ui.add_space(4.0);
-            ui.label(format!("{} in {} file{}.", fmt_size(n.size), fmt_count(n.files), if n.files == 1 { "" } else { "s" }));
+            if n.kind == Kind::Unreadable {
+                ui.label("DiskSage couldn't open this folder, so it doesn't know how much is inside.");
+            } else {
+                ui.label(format!("{} in {} file{}.", fmt_size(n.size), fmt_count(n.files), if n.files == 1 { "" } else { "s" }));
+            }
+            if n.incomplete {
+                ui.label("The scan was stopped early, so there may be more inside than this.");
+            }
             if let Some(id) = n.rule {
                 let rule = advice::rule(id);
                 ui.horizontal(|ui| {
@@ -1438,11 +1423,21 @@ struct Tile {
     title: bool,
 }
 
+/// The smallest tile worth drawing, in square pixels.
+const MIN_TILE: f32 = 40.0;
+
+/// The most tiles drawn for one folder, to keep the map quick with tens of thousands of files.
+const MAX_TILES: usize = 1000;
+
 /// Lays out `node`'s children inside `area`, recursing into folders while there's room.
 fn map_tiles(node: &Node, area: egui::Rect, path: &mut Vec<u32>, depth: usize, out: &mut Vec<Tile>) {
-    let kids: Vec<u64> = node.children.iter().take(300).map(|c| c.size).collect();
-    for (i, rect) in treemap::layout(&kids, area).into_iter().enumerate() {
-        if !rect.is_positive() || rect.area() < 6.0 {
+    // Only what's big enough to see, but scaled to the whole folder, so thousands of small files
+    // leave their space blank instead of the first few passing for all of it.
+    let total: u64 = node.children.iter().map(|c| c.size).sum();
+    let smallest = total as f32 / area.area().max(1.0) * MIN_TILE;
+    let kids: Vec<u64> = node.children.iter().map(|c| c.size).take_while(|&s| s > 0 && s as f32 >= smallest).take(MAX_TILES).collect();
+    for (i, rect) in treemap::layout(&kids, total, area).into_iter().enumerate() {
+        if !rect.is_positive() {
             continue;
         }
         let c = &node.children[i];
@@ -1463,7 +1458,7 @@ fn map_tiles(node: &Node, area: egui::Rect, path: &mut Vec<u32>, depth: usize, o
 
 /// Items with their own advice get the level's colour; inherited advice is only a faint tint, so
 /// the things worth looking at stand out.
-fn map_fill(n: &Node, dark: bool, card: Color32) -> Color32 {
+fn map_fill(n: &Node, dark: bool) -> Color32 {
     let full = level_fill(n.level(), dark);
     if n.own_rule {
         return full;
@@ -1476,7 +1471,6 @@ fn map_fill(n: &Node, dark: bool, card: Color32) -> Color32 {
         _ => 0.8,
     };
     let base = if dark { Color32::from_gray(0x34) } else { Color32::from_gray(0xd8) };
-    let _ = card;
     let mix = |a: u8, b: u8| (f32::from(b) + (f32::from(a) - f32::from(b)) * t).round() as u8;
     Color32::from_rgb(mix(full.r(), base.r()), mix(full.g(), base.g()), mix(full.b(), base.b()))
 }
@@ -1559,5 +1553,46 @@ fn describe_ext(ext: &str) -> &'static str {
         "bak" | "old" => "Backup copy",
         "torrent" => "Download link file",
         _ => "",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_folders_are_understood() {
+        assert_eq!(typed_path("  /data/x "), PathBuf::from("/data/x"));
+        assert_eq!(typed_path("\"/data/my files\""), PathBuf::from("/data/my files"));
+        assert_eq!(typed_path("~/x"), home_dir().unwrap().join("x"));
+        assert_eq!(typed_path("~"), home_dir().unwrap());
+        assert_eq!(typed_path("~old"), PathBuf::from("~old"));
+        if cfg!(windows) {
+            assert_eq!(typed_path("D:"), PathBuf::from("D:\\"));
+        }
+    }
+
+    #[test]
+    fn the_map_keeps_the_scale_with_many_small_files() {
+        let mut root = crate::demo::build().root;
+        let tiny = |i: usize| Node {
+            name: i.to_string().into(),
+            size: 1,
+            files: 1,
+            modified: 0,
+            children: vec![],
+            kind: Kind::File,
+            rule: None,
+            own_rule: false,
+            holds_protected: false,
+            incomplete: false,
+            expanded: false,
+        };
+        root.children = std::iter::once(Node { size: 100_000, ..tiny(0) }).chain((1..=100_000).map(tiny)).collect();
+        let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 500.0));
+        let mut tiles = vec![];
+        map_tiles(&root, area, &mut vec![], 0, &mut tiles);
+        assert_eq!(tiles.len(), 1);
+        assert!((tiles[0].rect.area() / area.area() - 0.5).abs() < 0.01, "half the bytes, half the map");
     }
 }

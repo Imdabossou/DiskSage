@@ -13,7 +13,19 @@ const GB: u64 = 1024 * MB;
 const DAY: u64 = 86_400;
 
 fn node(name: &str, kind: Kind, size: u64, modified: u64, children: Vec<Node>) -> Node {
-    Node { name: name.into(), size, files: 0, modified, children, kind, rule: None, own_rule: false, expanded: false }
+    Node {
+        name: name.into(),
+        size,
+        files: 0,
+        modified,
+        children,
+        kind,
+        rule: None,
+        own_rule: false,
+        holds_protected: false,
+        incomplete: false,
+        expanded: false,
+    }
 }
 
 struct Gen {
@@ -196,6 +208,7 @@ pub fn build() -> ScanResult {
     root.expanded = true;
     let mut r = ScanResult {
         root_path: PathBuf::from("C:\\Users\\Alex"),
+        real_path: PathBuf::from("C:\\Users\\Alex"),
         os: advice::WIN,
         demo: true,
         root,

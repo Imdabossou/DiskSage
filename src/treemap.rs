@@ -4,10 +4,11 @@
 use eframe::egui::{Rect, pos2};
 
 /// One rectangle per size, in the same order. `sizes` must be sorted biggest first; zero sizes
-/// get an empty rectangle.
-pub fn layout(sizes: &[u64], area: Rect) -> Vec<Rect> {
+/// get an empty rectangle. `total` is what the whole area stands for: when it's more than the sizes
+/// add up to, the rest of the area stays empty.
+pub fn layout(sizes: &[u64], total: u64, area: Rect) -> Vec<Rect> {
     let mut out = vec![Rect::NOTHING; sizes.len()];
-    let total: f64 = sizes.iter().map(|&s| s as f64).sum();
+    let total = total as f64;
     if total <= 0.0 || area.width() <= 0.0 || area.height() <= 0.0 {
         return out;
     }
@@ -72,7 +73,7 @@ mod tests {
     fn tiles_cover_the_area_in_proportion() {
         let area = Rect::from_min_max(pos2(0.0, 0.0), pos2(600.0, 400.0));
         let sizes = [600, 600, 400, 200, 200, 100, 50, 0];
-        let rects = layout(&sizes, area);
+        let rects = layout(&sizes, 2150, area);
         let total: f32 = rects.iter().filter(|r| r.is_positive()).map(|r| r.area()).sum();
         assert!((total - area.area()).abs() < 1.0, "{total}");
         let per_unit = area.area() / 2150.0;
@@ -98,7 +99,7 @@ mod tests {
     #[test]
     fn empty_input_is_fine() {
         let area = Rect::from_min_max(pos2(0.0, 0.0), pos2(10.0, 10.0));
-        assert!(layout(&[], area).is_empty());
-        assert_eq!(layout(&[0, 0], area).len(), 2);
+        assert!(layout(&[], 0, area).is_empty());
+        assert_eq!(layout(&[0, 0], 0, area).len(), 2);
     }
 }

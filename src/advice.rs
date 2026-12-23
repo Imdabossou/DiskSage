@@ -97,12 +97,29 @@ pub struct Rule {
     pub children_ok: bool,
     target: Target,
     sibling: Option<&'static str>,
+    /// Generic rules only: may mark something deletable inside app data that is otherwise "Keep".
+    ok_in_app_data: bool,
+    /// Only matches where programs keep their data. Elsewhere the name says too little: a source
+    /// tree can have a folder called `cache` too.
+    needs_app_data: bool,
+    /// Applies even inside installed programs (Steam keeps its games in Program Files).
+    anywhere: bool,
 }
 
 impl Rule {
     /// Matches by name or file type anywhere, rather than by a known place.
     pub fn is_generic(&self) -> bool {
         !matches!(self.pat, Abs(_))
+    }
+
+    /// A folder holding something with this rule can't be deleted as a whole: a known place that
+    /// must stay or needs its own tool, or a mailbox.
+    pub fn protects_parents(&self) -> bool {
+        match self.pat {
+            Abs(_) => matches!(self.level, Level::Keep | Level::Tool),
+            Ext(_) => self.level == Level::Keep,
+            Tail(_) => false,
+        }
     }
 
     /// Shown on the Suggestions tab.
@@ -137,6 +154,21 @@ impl Rule {
         self.target = Target::File;
         self
     }
+    const fn ok_in_app_data(mut self) -> Rule {
+        self.ok_in_app_data = true;
+        self
+    }
+    /// A program's cache folder, recognised by its name alone.
+    const fn app_cache(mut self) -> Rule {
+        self.target = Target::Dir;
+        self.needs_app_data = true;
+        self.ok_in_app_data = true;
+        self.contents()
+    }
+    const fn anywhere(mut self) -> Rule {
+        self.anywhere = true;
+        self
+    }
     const fn next_to(mut self, sibling: &'static str) -> Rule {
         self.sibling = Some(sibling);
         self.target = Target::Dir;
@@ -149,7 +181,22 @@ const fn r(os: u8, pat: Pat, level: Level, title: &'static str, why: &'static st
         Level::Safe | Level::Review => (Act::Trash, true),
         _ => (Act::None, false),
     };
-    Rule { os, pat, level, title, why, how, sticky: false, act, children_ok, target: Target::Any, sibling: None }
+    Rule {
+        os,
+        pat,
+        level,
+        title,
+        why,
+        how,
+        sticky: false,
+        act,
+        children_ok,
+        target: Target::Any,
+        sibling: None,
+        ok_in_app_data: false,
+        needs_app_data: false,
+        anywhere: false,
+    }
 }
 
 use Level::*;
@@ -163,6 +210,13 @@ const YOUR_FILES_HOW: &str = "Delete what you're sure you don't need. Photos and
 const CACHE_WHY: &str =
     "A cache: copies a program keeps so it can start or load things faster. The program rebuilds it when needed, so nothing is lost.";
 const CACHE_HOW: &str = "Close the program first. It may be a little slower the next time it starts while it rebuilds the cache.";
+
+const HOMES_WHY: &str = "Holds the home folder of every user on this computer: all their files and settings.";
+const HOMES_HOW: &str = "Open a home folder and look at the biggest items inside it.";
+const GO_WHY: &str = "Source code of modules Go downloaded. It fetches them again when a project needs them.";
+const GO_HOW: &str = "`go clean -modcache`. The files are write-protected, so deleting them by hand often fails halfway.";
+const OLLAMA_WHY: &str = "AI models you downloaded with Ollama. Each one can take many GB.";
+const OLLAMA_HOW: &str = "`ollama list` shows them and `ollama rm name` removes one. You can download it again later.";
 
 /// Order matters: at any one folder the first matching rule wins, so specific rules come first.
 pub static RULES: &[Rule] = &[
@@ -500,6 +554,27 @@ pub static RULES: &[Rule] = &[
     r(WIN, Abs(&["users", "*", "appdata", "roaming", "npm"]), Keep, "Globally installed npm tools",
         "Command-line tools installed with `npm install -g`. Deleting files here breaks those tools.",
         "Remove a tool with `npm uninstall -g name`.").sticky(),
+    r(WM, Abs(&["users", "*", "go", "pkg", "mod"]), Tool, "Go module downloads", GO_WHY, GO_HOW).sticky(),
+    r(LINUX, Abs(&["home", "*", "go", "pkg", "mod"]), Tool, "Go module downloads", GO_WHY, GO_HOW).sticky(),
+    r(WM, Abs(&["users", "*", ".gradle", "wrapper", "dists"]), Safe, "Gradle versions",
+        "Copies of Gradle itself, one per version your projects use. Downloaded again when needed.",
+        "Delete the folder while no Gradle build is running."),
+    r(LINUX, Abs(&["home", "*", ".gradle", "wrapper", "dists"]), Safe, "Gradle versions",
+        "Copies of Gradle itself, one per version your projects use. Downloaded again when needed.",
+        "Delete the folder while no Gradle build is running."),
+    r(WM, Abs(&["users", "*", ".ollama", "models"]), Review, "Ollama AI models", OLLAMA_WHY, OLLAMA_HOW).sticky().hands_off(),
+    r(LINUX, Abs(&["home", "*", ".ollama", "models"]), Review, "Ollama AI models", OLLAMA_WHY, OLLAMA_HOW).sticky().hands_off(),
+    r(WM, Abs(&["users"]), Keep, "Everyone's home folders", HOMES_WHY, HOMES_HOW),
+    r(LINUX, Abs(&["home"]), Keep, "Everyone's home folders", HOMES_WHY, HOMES_HOW),
+    r(LINUX | MAC, Abs(&["nix"]), Tool, "Nix store",
+        "Software installed with Nix, including older versions you could roll back to. Nothing here may be deleted by hand.",
+        "`nix-collect-garbage -d` removes old versions and whatever nothing uses any more.").sticky(),
+    r(LINUX, Tail(&[".trash-*"]), Tool, "Trash on this drive",
+        "Things you deleted from this drive go here first and still take space until you empty the Trash.",
+        "Empty the Trash from your file manager while the drive is connected. Check nothing in it is still wanted first.").dir().sticky().hands_off(),
+    r(MAC, Tail(&[".trashes"]), Tool, "Bin on this drive",
+        "Things you deleted from this drive go here first and still take space until you empty the Bin.",
+        "Empty the Bin while the drive is connected. Check nothing in it is still wanted first.").dir().sticky().hands_off(),
     r(WM, Abs(&["users", "*"]), Review, "A user's home folder",
         "Everything here belongs to you (or someone else who uses this computer). Only they can say what's still needed.",
         "Open it and look at the biggest folders first; DiskSage explains the ones it recognises.").keep_self(),
@@ -513,16 +588,16 @@ pub static RULES: &[Rule] = &[
     // ---------------------------------------------------------------- Anywhere
     r(ALL, Tail(&["steamapps", "common"]), Review, "Installed Steam games",
         "Your installed games. Deleting a game's folder here confuses Steam.",
-        "Uninstall games you don't play from Steam: right-click the game > Manage > Uninstall. You can download them again any time.").sticky().hands_off(),
+        "Uninstall games you don't play from Steam: right-click the game > Manage > Uninstall. You can download them again any time.").sticky().hands_off().anywhere(),
     r(ALL, Tail(&["steamapps", "shadercache"]), Safe, "Steam shader cache",
         "Graphics code compiled for your GPU. Steam and the games rebuild it.",
-        "Empty the folder; the first launch of each game may stutter briefly while it rebuilds.").contents(),
+        "Empty the folder; the first launch of each game may stutter briefly while it rebuilds.").contents().anywhere(),
     r(ALL, Tail(&["steamapps", "downloading"]), Review, "Unfinished Steam downloads",
         "Partly downloaded games or updates.",
-        "Cancel or finish the downloads in Steam.").hands_off(),
+        "Cancel or finish the downloads in Steam.").hands_off().anywhere(),
     r(ALL, Tail(&["steamapps"]), Review, "Steam library",
         "Games, downloads and data Steam manages.",
-        "Manage games from inside Steam.").sticky().hands_off(),
+        "Manage games from inside Steam.").sticky().hands_off().anywhere(),
     r(ALL, Tail(&[".git"]), Review, "Git history",
         "The full history of a project. Deleting it keeps the current files but loses every earlier version.",
         "If the history is also on GitHub or another server, `git gc` can shrink it. Don't delete it unless you're sure.").dir().sticky().hands_off(),
@@ -549,21 +624,28 @@ pub static RULES: &[Rule] = &[
         "Delete it while no build is running.").next_to("settings.gradle.kts"),
     r(ALL, Tail(&["__pycache__"]), Safe, "Python bytecode cache",
         "Compiled copies of Python files. Python makes them again when it runs.",
-        "Delete it.").dir(),
+        "Delete it.").dir().ok_in_app_data(),
+    r(ALL, Tail(&["site-packages"]), Keep, "Installed Python packages",
+        "Packages a Python installation or environment needs to run. Deleting folders here breaks it.",
+        "Remove a package with `pip uninstall name`, or delete the whole environment if you no longer use it.").dir().sticky(),
+    r(LINUX, Tail(&["dist-packages"]), Keep, "Installed Python packages",
+        "Packages a Python installation needs to run. Deleting folders here breaks it.",
+        "Remove a package with your package manager or `pip uninstall name`.").dir().sticky(),
     r(ALL, Tail(&[".venv"]), Review, "Python virtual environment",
         "Packages installed for one Python project. It can be rebuilt from the project's requirements.",
         "Delete it from projects you aren't using; recreate it with `python -m venv .venv` and reinstall the requirements.").dir(),
     r(ALL, Tail(&[".next"]), Safe, "Next.js build output", "Build output for a web project, made again on the next build.", "Delete it.").next_to("package.json"),
-    r(ALL, Tail(&["code cache"]), Safe, "Browser or app code cache", CACHE_WHY, CACHE_HOW).dir().contents(),
-    r(ALL, Tail(&["gpucache"]), Safe, "Graphics cache", CACHE_WHY, CACHE_HOW).dir().contents(),
-    r(ALL, Tail(&["shadercache"]), Safe, "Shader cache", CACHE_WHY, CACHE_HOW).dir().contents(),
-    r(ALL, Tail(&["grshadercache"]), Safe, "Shader cache", CACHE_WHY, CACHE_HOW).dir().contents(),
-    r(ALL, Tail(&["dawncache"]), Safe, "Graphics cache", CACHE_WHY, CACHE_HOW).dir().contents(),
-    r(ALL, Tail(&["dxcache"]), Safe, "Shader cache", CACHE_WHY, CACHE_HOW).dir().contents(),
-    r(ALL, Tail(&["glcache"]), Safe, "Shader cache", CACHE_WHY, CACHE_HOW).dir().contents(),
-    r(ALL, Tail(&["cache_data"]), Safe, "Browser cache", CACHE_WHY, CACHE_HOW).dir().contents(),
-    r(ALL, Tail(&["cache"]), Safe, "Cache", CACHE_WHY, CACHE_HOW).dir().contents(),
-    r(ALL, Tail(&["caches"]), Safe, "Caches", CACHE_WHY, CACHE_HOW).dir().contents(),
+    r(ALL, Tail(&["code cache"]), Safe, "Browser or app code cache", CACHE_WHY, CACHE_HOW).app_cache(),
+    r(ALL, Tail(&["gpucache"]), Safe, "Graphics cache", CACHE_WHY, CACHE_HOW).app_cache(),
+    r(ALL, Tail(&["shadercache"]), Safe, "Shader cache", CACHE_WHY, CACHE_HOW).app_cache(),
+    r(ALL, Tail(&["grshadercache"]), Safe, "Shader cache", CACHE_WHY, CACHE_HOW).app_cache(),
+    r(ALL, Tail(&["dawncache"]), Safe, "Graphics cache", CACHE_WHY, CACHE_HOW).app_cache(),
+    r(ALL, Tail(&["dxcache"]), Safe, "Shader cache", CACHE_WHY, CACHE_HOW).app_cache(),
+    r(ALL, Tail(&["glcache"]), Safe, "Shader cache", CACHE_WHY, CACHE_HOW).app_cache(),
+    r(ALL, Tail(&["cache_data"]), Safe, "Browser cache", CACHE_WHY, CACHE_HOW).app_cache(),
+    r(ALL, Tail(&["cache2"]), Safe, "Browser cache", CACHE_WHY, CACHE_HOW).app_cache(),
+    r(ALL, Tail(&["cache"]), Safe, "Cache", CACHE_WHY, CACHE_HOW).app_cache(),
+    r(ALL, Tail(&["caches"]), Safe, "Caches", CACHE_WHY, CACHE_HOW).app_cache(),
     r(WIN, Tail(&["ext4.vhdx"]), Review, "WSL Linux disk",
         "A whole Linux system for WSL lives in this one file. Deleting it deletes that Linux install and everything in it.",
         "Remove a distro you don't use with `wsl --unregister name`. The file doesn't shrink when you delete files inside Linux; `wsl --manage name --set-sparse true` lets it give space back.").file().hands_off(),
@@ -590,7 +672,7 @@ pub static RULES: &[Rule] = &[
         "In Outlook, lower Account Settings > \"Download email for the past\" to keep less offline.").file(),
     r(ALL, Ext(&["dmp", "mdmp", "hdmp"]), Safe, "Crash dump",
         "Saved when a program crashed, for troubleshooting. Not needed to run anything.",
-        "Delete it unless you're investigating that crash.").file(),
+        "Delete it unless you're investigating that crash.").file().ok_in_app_data(),
     r(ALL, Ext(&["tmp", "temp"]), Safe, "Temporary file",
         "A short-lived working file a program forgot to clean up.",
         "Delete it if no program has it open.").file(),
@@ -656,10 +738,90 @@ fn ends_with(comps: &[String], pat: &[&str]) -> bool {
     comps.len() >= pat.len() && comps[comps.len() - pat.len()..].iter().zip(pat).all(|(c, p)| glob(p, c))
 }
 
+/// What the folders above an item say about it.
+#[derive(Clone, Copy, Default)]
+pub struct Above {
+    /// The rule it would inherit.
+    pub rule: Option<RuleId>,
+    /// One of them has a sticky rule, which switches off the generic rules.
+    pub sticky: bool,
+}
+
+impl Above {
+    /// What applies to things inside a folder whose own rule is `own`.
+    pub fn enter(self, own: Option<RuleId>) -> Above {
+        Above { rule: own.or(self.rule), sticky: self.sticky || own.is_some_and(|id| rule(id).sticky) }
+    }
+}
+
+/// Fedora's atomic desktops (Silverblue, Bazzite) keep `/home` at `/var/home`.
+fn usual_place(comps: &[String], os: u8) -> &[String] {
+    if os == LINUX && comps.len() > 1 && comps[0] == "var" && comps[1] == "home" { &comps[1..] } else { comps }
+}
+
+/// The top of another drive, mounted below a system folder. What's on it has nothing to do with
+/// that folder: a USB disk under `/run/media` isn't "runtime files".
+fn is_drive_top(comps: &[String], os: u8) -> bool {
+    os == LINUX && matches!(comps, [a, b, _, _] if a == "run" && b == "media")
+        || os == LINUX && matches!(comps, [a, b, _] if a == "var" && b == "mnt")
+}
+
+/// The folder directly inside a home folder that holds this item, such as `.config` or `appdata`.
+fn home_child(comps: &[String]) -> Option<&str> {
+    let i = match comps.first()?.as_str() {
+        "users" | "home" => 2,
+        "root" => 1,
+        _ => return None,
+    };
+    // The item itself doesn't count.
+    (i + 1 < comps.len()).then(|| comps[i].as_str())
+}
+
+/// Whether a rule that goes by name or file type may apply here.
+fn generic_applies(r: &Rule, comps: &[String], above: Above) -> bool {
+    let level = above.rule.map(|id| rule(id).level);
+    if r.anywhere {
+        // Not in the Trash, though: a library in there is just something thrown away.
+        return !matches!(level, Some(Safe | Tool));
+    }
+    if above.sticky && (r.level != Keep || matches!(r.pat, Ext(_))) {
+        return false;
+    }
+    let hidden = home_child(comps).is_some_and(|c| c.starts_with('.'));
+    if r.needs_app_data {
+        // Not every hidden folder: tools like rbenv and people's dotfiles keep code in theirs.
+        const APP_DATA: [&str; 10] =
+            ["appdata", "library", ".config", ".local", ".var", ".mozilla", ".thunderbird", ".librewolf", ".steam", ".minecraft"];
+        // Add-ons and packages are programs: a folder called "cache" in one can be its code.
+        const CODE: [&str; 5] = ["extensions", "node_modules", "gems", "vendor", "src"];
+        if !home_child(comps).is_some_and(|c| APP_DATA.contains(&c)) || comps.iter().any(|c| CODE.contains(&c.as_str())) {
+            return false;
+        }
+    }
+    // Project folders with build output don't live in hidden folders; installed add-ons do.
+    if r.sibling.is_some() && hidden {
+        return false;
+    }
+    match level {
+        // Inside a temporary or cache folder everything is safe: a zip in Temp is still temp.
+        Some(Safe) => false,
+        // A file type alone never makes a program's data deletable.
+        Some(Keep | Tool) => r.act == Act::None || r.ok_in_app_data,
+        _ => true,
+    }
+}
+
+/// LevelDB, inside most browsers and Electron apps, keeps its newest data in files like
+/// `000003.log`. Those are a database, not a log.
+fn is_database_log(stem: &str, ext: &str) -> bool {
+    ext == "log" && stem.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// The rule for the item at `comps` (lowercase, its own name last), if one matches it directly.
-/// `sticky` says a folder above has a sticky rule, which switches off the generic rules.
-pub fn match_node_os(comps: &[String], is_dir: bool, sticky: bool, has_sibling: &dyn Fn(&str) -> bool, os: u8) -> Option<RuleId> {
+pub fn match_node_os(comps: &[String], is_dir: bool, above: Above, has_sibling: &dyn Fn(&str) -> bool, os: u8) -> Option<RuleId> {
+    let comps = usual_place(comps, os);
     let name = comps.last()?;
+    let ext = if is_dir { None } else { name.rsplit_once('.').filter(|(stem, e)| !stem.is_empty() && !is_database_log(stem, e)).map(|(_, e)| e) };
     RULES
         .iter()
         .position(|r| {
@@ -673,30 +835,30 @@ pub fn match_node_os(comps: &[String], is_dir: bool, sticky: bool, has_sibling: 
             }
             let hit = match r.pat {
                 Abs(p) => p.len() == comps.len() && ends_with(comps, p),
-                Tail(p) => (!sticky || r.level == Keep) && ends_with(comps, p),
-                Ext(exts) => !is_dir && !sticky && name.rsplit_once('.').is_some_and(|(stem, e)| !stem.is_empty() && exts.contains(&e)),
+                Tail(p) => ends_with(comps, p),
+                Ext(exts) => ext.is_some_and(|e| exts.contains(&e)),
             };
-            hit && r.sibling.is_none_or(has_sibling)
+            hit && (!r.is_generic() || generic_applies(r, comps, above)) && r.sibling.is_none_or(has_sibling)
         })
         .map(|i| i as RuleId)
 }
 
-/// Advice for a whole path, as if every folder on the way had been scanned: the deepest rule
-/// that applies, whether it matched the last name itself, and whether a sticky rule is in force.
-pub fn match_path_os(comps: &[String], is_dir: bool, os: u8) -> (Option<RuleId>, bool, bool) {
-    let mut found = None;
+/// Goes one step down, to the item at `comps`: what applies there, and whether a rule of its own did.
+pub fn step(comps: &[String], is_dir: bool, above: Above, has_sibling: &dyn Fn(&str) -> bool, os: u8) -> (Above, bool) {
+    let above = if is_drive_top(comps, os) { Above::default() } else { above };
+    let own = match_node_os(comps, is_dir, above, has_sibling, os);
+    (above.enter(own), own.is_some())
+}
+
+/// Advice for a whole path, as if every folder on the way had been scanned: what applies to it and
+/// to things inside it, and whether a rule matched the last name itself.
+pub fn match_path_os(comps: &[String], is_dir: bool, os: u8) -> (Above, bool) {
+    let mut above = Above::default();
     let mut own = false;
-    let mut sticky = false;
     for depth in 1..=comps.len() {
-        let last = depth == comps.len();
-        let hit = match_node_os(&comps[..depth], !last || is_dir, sticky, &|_| false, os);
-        own = hit.is_some();
-        if let Some(id) = hit {
-            found = Some(id);
-            sticky |= rule(id).sticky;
-        }
+        (above, own) = step(&comps[..depth], depth < comps.len() || is_dir, above, &|_| false, os);
     }
-    (found, own, sticky)
+    (above, own)
 }
 
 #[cfg(test)]
@@ -708,11 +870,11 @@ mod tests {
     }
 
     fn title(p: &str, dir: bool, os: u8) -> Option<&'static str> {
-        match_path_os(&comps(p), dir, os).0.map(|id| rule(id).title)
+        match_path_os(&comps(p), dir, os).0.rule.map(|id| rule(id).title)
     }
 
     fn level(p: &str, dir: bool, os: u8) -> Level {
-        match_path_os(&comps(p), dir, os).0.map_or(Unknown, |id| rule(id).level)
+        match_path_os(&comps(p), dir, os).0.rule.map_or(Unknown, |id| rule(id).level)
     }
 
     #[test]
@@ -733,23 +895,101 @@ mod tests {
         // node_modules inside an installed program is part of that program.
         let has_pkg = |s: &str| s == "package.json";
         let c = comps(r"C:\Program Files\Some App\resources\node_modules");
-        let (r, _, sticky) = match_path_os(&c[..c.len() - 1], true, WIN);
-        assert_eq!(rule(r.unwrap()).level, Keep);
-        assert!(sticky);
-        assert_eq!(match_node_os(&c, true, sticky, &has_pkg, WIN), None);
+        let (above, _) = match_path_os(&c[..c.len() - 1], true, WIN);
+        assert_eq!(rule(above.rule.unwrap()).level, Keep);
+        assert!(above.sticky);
+        assert_eq!(match_node_os(&c, true, above, &has_pkg, WIN), None);
         assert_eq!(level(r"C:\Program Files\App\big.iso", false, WIN), Keep);
         assert_eq!(level(r"C:\Program Files\App\Cache", true, WIN), Keep);
         // Outside, the same names are fine.
         let c = comps("/home/ann/code/site/node_modules");
-        assert_eq!(match_node_os(&c, true, false, &has_pkg, LINUX).map(|id| rule(id).level), Some(Safe));
-        assert_eq!(match_node_os(&c, true, false, &|_| false, LINUX), None, "needs package.json beside it");
+        assert_eq!(match_node_os(&c, true, Above::default(), &has_pkg, LINUX).map(|id| rule(id).level), Some(Safe));
+        assert_eq!(match_node_os(&c, true, Above::default(), &|_| false, LINUX), None, "needs package.json beside it");
         // A globally installed npm tool is a program, even with package.json beside it.
         assert_eq!(level("/usr/local/lib/node_modules/cf/node_modules", true, LINUX), Keep);
         assert_eq!(level("/home/a/.local/opt/node/lib/node_modules/cf/node_modules", true, LINUX), Keep);
         let c = comps("/home/a/.nvm/versions/node/v24/lib/node_modules/cf/node_modules");
-        let (r, _, sticky) = match_path_os(&c[..c.len() - 1], true, LINUX);
-        assert_eq!(rule(r.unwrap()).level, Keep);
-        assert_eq!(match_node_os(&c, true, sticky, &has_pkg, LINUX), None);
+        let (above, _) = match_path_os(&c[..c.len() - 1], true, LINUX);
+        assert_eq!(rule(above.rule.unwrap()).level, Keep);
+        assert_eq!(match_node_os(&c, true, above, &has_pkg, LINUX), None);
+        // So are an editor add-on's packages and an app unpacked into app data.
+        for (p, os) in
+            [(r"C:\Users\a\AppData\Local\slack\app-4\resources\app\node_modules", WIN), ("/home/a/.vscode/extensions/x/node_modules", LINUX)]
+        {
+            let c = comps(p);
+            let (above, _) = match_path_os(&c[..c.len() - 1], true, os);
+            assert_eq!(match_node_os(&c, true, above, &has_pkg, os), None, "{p}");
+        }
+    }
+
+    #[test]
+    fn app_data_is_not_deletable_by_file_type() {
+        // LevelDB's live data, as used by Chrome, Discord, Slack and VS Code.
+        assert_eq!(level(r"C:\Users\a\AppData\Roaming\discord\Local Storage\leveldb\000003.log", false, WIN), Keep);
+        assert_eq!(level("/home/a/projects/db/000003.log", false, LINUX), Review);
+        assert_eq!(level("/home/a/projects/build.log", false, LINUX), Safe);
+        // Windows' own databases log like this.
+        assert_eq!(level(r"C:\Users\a\AppData\Local\Microsoft\Windows\WebCache\V01.log", false, WIN), Keep);
+        assert_eq!(level("/var/lib/mysql/redo.log", false, LINUX), Keep);
+        assert_eq!(level("/home/a/.local/share/game/data.zip", false, LINUX), Keep);
+        // Advice that offers no deletion still gets through, and so do crash dumps.
+        assert_eq!(title("/home/a/.local/share/gnome-boxes/images/win.qcow2", false, LINUX), Some("Virtual machine disk"));
+        assert_eq!(level(r"C:\Users\a\AppData\Local\Game\crash.dmp", false, WIN), Safe);
+    }
+
+    #[test]
+    fn a_folder_called_cache_is_only_safe_in_app_data() {
+        assert_eq!(level("/home/a/.config/Code/Cache", true, LINUX), Safe);
+        assert_eq!(level("/home/a/.mozilla/firefox/x.default/cache2", true, LINUX), Safe);
+        assert_eq!(level("/Users/a/Library/Application Support/Slack/Cache", true, MAC), Safe);
+        assert_eq!(level("/home/a/src/linux/drivers/cache", true, LINUX), Review, "source code");
+        assert_eq!(level(r"D:\work\shop\src\cache", true, WIN), Unknown);
+        assert_eq!(level("/var/cache", true, LINUX), Keep);
+        assert_eq!(level("/home/a/.vscode/extensions/x/out/cache", true, LINUX), Review, "an add-on's code");
+        assert_eq!(level("/home/a/.rbenv/versions/3/lib/ruby/gems/3/gems/activesupport-7/lib/active_support/cache", true, LINUX), Review);
+        assert_eq!(level("/home/a/.dotfiles/src/cache", true, LINUX), Review);
+        assert_eq!(level("/home/a/.pyenv/versions/3/lib/python3/site-packages/pip/_vendor/cachecontrol/caches", true, LINUX), Keep);
+    }
+
+    #[test]
+    fn steam_games_are_recognised_everywhere() {
+        for (p, os) in
+            [(r"C:\Program Files (x86)\Steam\steamapps", WIN), (r"D:\SteamLibrary\steamapps", WIN), ("/home/a/.local/share/Steam/steamapps", LINUX)]
+        {
+            assert_eq!(title(p, true, os), Some("Steam library"), "{p}");
+            assert_eq!(title(&format!("{p}/common/Game/data.zip"), false, os), Some("Installed Steam games"), "{p}");
+            assert_eq!(title(&format!("{p}/shadercache"), true, os), Some("Steam shader cache"), "{p}");
+        }
+    }
+
+    #[test]
+    fn steam_games_in_the_trash_are_just_trash() {
+        assert_eq!(title("/home/a/.local/share/Trash/files/SteamLibrary/steamapps/shadercache", true, LINUX), Some("Trash"));
+    }
+
+    #[test]
+    fn a_usb_disk_is_not_part_of_the_system() {
+        assert_eq!(level("/run/media/sam/USB", true, LINUX), Unknown);
+        assert_eq!(title("/run/media/sam/USB/film.mkv", false, LINUX), Some("Video"));
+        assert_eq!(level("/var/mnt/data/stuff", true, LINUX), Unknown);
+        assert_eq!(level("/run/user/1000", true, LINUX), Keep);
+        assert_eq!(level("/run/media", true, LINUX), Keep);
+    }
+
+    #[test]
+    fn home_folders_are_protected_as_a_whole() {
+        assert_eq!(level(r"C:\Users", true, WIN), Keep);
+        assert_eq!(level("/home", true, LINUX), Keep);
+        assert_eq!(title("/home/a", true, LINUX), Some("A user's home folder"));
+        // Bazzite and Silverblue.
+        assert_eq!(title("/var/home/a/Downloads", true, LINUX), Some("Downloads"));
+        assert_eq!(level("/var/home/a/.cache/x", true, LINUX), Safe);
+        assert_eq!(level("/var/home", true, LINUX), Keep);
+    }
+
+    #[test]
+    fn scanning_inside_a_cache_agrees_with_scanning_above_it() {
+        assert_eq!(level("/home/a/.cache/pkg/thing.zip", false, LINUX), Safe);
     }
 
     #[test]

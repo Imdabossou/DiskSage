@@ -25,6 +25,7 @@ CI runs fmt, clippy and the tests on Linux, Windows and macOS, then builds the b
 | --- | --- |
 | `src/scan.rs` | The parallel scanner. Stays on one drive, handles hard links and cloud placeholders |
 | `src/advice.rs` | The rules that label each item |
+| `src/disks.rs` | The drives, and what is mounted where |
 | `src/actions.rs` | Moving to the Recycle Bin or Trash, with the safety checks |
 | `src/app.rs` | The window: Folders, Map, Suggestions, Largest files, File types and the details panel |
 | `src/treemap.rs` | The map layout |
